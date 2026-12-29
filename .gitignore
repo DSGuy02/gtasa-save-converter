@@ -1,0 +1,51 @@
+# Byte-compiled / optimized files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+dist/
+build/
+*.egg-info/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.cache/
+
+# Personal save files, backups, converted outputs, local logs & game assets
+RD_LOG.txt
+fixtures/
+converted_*/
+device_backup*/
+android_saves/
+pc_saves/
+out/
+*.b
+*.sav
+*.set
+CINFO.BIN
+*.scm
+*.img
+*.gxt
+*.dat
+
+# Environment files & secrets
+.env
+.env.local
+*.pem
+
+# Editor & OS artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
