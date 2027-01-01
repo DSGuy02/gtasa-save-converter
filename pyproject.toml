@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gtasa-save-converter"
-version = "1.0.0"
-description = "Bidirectional GTA: San Andreas save file converter (Classic PC <-> Android Mobile, non-Definitive Edition)"
+version = "2.0.0"
+description = "Bidirectional GTA: San Andreas save file converter (Classic PC <-> Classic Android <-> Definitive Edition)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
@@ -17,4 +17,4 @@ gtasa-convert = "gtasa_save_converter.cli:main"
 include = ["gtasa_save_converter*"]
 
 [tool.setuptools.package-data]
-gtasa_save_converter = ["data/*.json"]
+gtasa_save_converter = ["data/*.json", "data/*.bin"]

@@ -1,12 +1,13 @@
-"""Data models representing a parsed GTA: San Andreas save file (PC or Android)."""
+"""Data models representing a parsed GTA: San Andreas save file (Classic PC, Android, or Definitive Edition)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Literal
 
-Platform = Literal["pc", "android"]
+Platform = Literal["pc", "android", "de"]
 PcVersion = Literal["1.0", "2.0"]
 AndroidLayout = Literal["2.10", "1.08"]
+SealVariant = Literal["inverted", "plain"]
 
 
 @dataclass
@@ -37,6 +38,11 @@ class Block00SimpleVars:
     # Android-only
     android_prefs_raw: bytes | None = None  # 31 bytes (+385..+415)
     cp_index: int = 0
+    # Definitive Edition-only
+    de_prefs_raw: bytes | None = None       # 15 bytes (+0x9E..+0xAC)
+    de_extra_cam_byte: int = 0x02           # 1 byte (+0x59)
+    de_mid_zero_block: bytes | None = None  # 23 bytes (+0x86..+0x9C)
+    de_timestamp_ticks: int = 0             # Unreal FDateTime UTC ticks (100ns since 0001-01-01)
 
     @property
     def current_town(self) -> int:
@@ -87,6 +93,7 @@ class ScriptThread:
     relative_return_stack: list[int]  # 8 uint32s
     mission_code: bytes | None = None # 69,000 B (Android mission/checkpoint saves only)
     mission_locals: bytes | None = None  # 4,096 B (Android mission/checkpoint saves only)
+    stack_depth_pad: int = 0          # uint16 alignment pad after stack_depth
 
     @property
     def is_mission(self) -> bool:
@@ -146,8 +153,11 @@ class SavedPed:
     melee_flags: int
     ped_and_phys_flags: bytes         # 20 bytes (Android only; zeroed/default)
     # Player extension (only when ped_type == 0)
-    player_ext_base: bytes | None = None  # 132 bytes (identical PC & Android)
-    wanted_multiplier: float = 1.0        # Android only (+132..+135)
+    player_ext_base: bytes | None = None  # 132 bytes (identical PC & Android & DE)
+    wanted_multiplier: float = 1.0        # Android & DE (+132..+135)
+    # Definitive Edition-only
+    de_tail_56: bytes | None = None       # 56 bytes (+420..+476)
+    de_extra_byte: int = 0                # rev >= 41 trailing entity byte
 
 
 @dataclass
@@ -156,26 +166,34 @@ class SavedObject:
     model_id: int
     head_32: bytes                    # +0x00..+0x1F (32B identical: pos, right, forward, pad, msg, amt, endOfLife)
     entity_flags_lo: int              # uint32 (+0x20..+0x23)
-    entity_flags_hi: int              # uint32 (Android v2.10+ +0x24..+0x27, 0 on PC/v1.08)
+    entity_flags_hi: int              # uint32 (Android v2.10+ & DE +0x24..+0x27, 0 on PC/v1.08)
     object_flags: int                 # uint32
     created_by: int                   # uint8
     col_damage_effect: int            # uint8
     stored_col_damage_effect: int     # uint8
     physical_flags: int               # uint8
-    streamed_script_brain: int = -1   # int16 (Android only; -1 default)
+    streamed_script_brain: int = -1   # int16 (Android & DE; -1 default)
+    # Definitive Edition-only
+    de_tail_36: bytes | None = None   # 36 bytes (+52..+88)
+    de_extra_byte: int = 0            # rev >= 41 trailing entity byte
+    de_pad_28_29: bytes = b"\x00\x00" # 2 bytes (+0x28..+0x29 alignment pad in v2.10/DE)
 
 
 @dataclass
 class Block02Pools:
     peds: list[SavedPed]
     objects: list[SavedObject]
-    # Android-only
+    # Android & DE
     vehicle_count: int = 0
     vehicles_raw: bytes = b""
     vehicle_tail_handles: tuple[int, int, int, int] = (-1, 3, 1, -1)
     is_mission_save: bool = False
     mission_pool_data_raw: bytes = b""
     mission_post_objects_raw: bytes = b""
+    # Definitive Edition-only
+    de_pools_gap22: bytes | None = None
+    de_is_autosave_pool: bool = False
+    de_autosave_post_gap_raw: bytes = b""
 
 
 @dataclass
@@ -191,19 +209,35 @@ class SavedSaveFile:
     block01: Block01Scripts
     block02: Block02Pools
     # Raw bodies (excluding 5-byte "BLOCK" tag) for blocks 3..27
+    # Note: raw_blocks[16] is ALWAYS stored in canonical 1,940-byte Classic STATS layout!
     raw_blocks: dict[int, bytes]              # keys 3..27
     # Block 9 radar blips (list of 40-byte entries)
     radar_blips: list[bytes]
     # Block 23 gang wars
-    gang_wars_base: bytes                     # 88 bytes (identical PC & Android)
-    gang_wars_mobile_ext: bytes = b"\x00\x00\x00\x00\xff\xff\xff\xff"  # 8 bytes (Android only)
-    # Block 28 CPostEffects (Android only, 348 bytes)
+    gang_wars_base: bytes                     # 88 bytes (identical PC, Android & DE)
+    gang_wars_mobile_ext: bytes = b"\x00\x00\x00\x00\xff\xff\xff\xff"  # 8 bytes (Android & DE)
+    # Block 28 CPostEffects (Android & DE, 348 bytes)
     post_effects_raw: bytes | None = None
     # SaveBriefs (Android only, list of 20 (label_bytes, 6 ints))
     briefs: list[tuple[bytes, tuple[int, ...]]] | None = None
+    # Definitive Edition-only metadata & extensions
+    de_revision: int | None = None
+    de_seal_variant: SealVariant | None = None
+    de_seal_stored: bytes | None = None
+    de_seal_valid: bool | None = None
+    de_metadata_raw: bytes | None = None
+    de_radar_tail2: bytes = b"\x01\x00"
+    de_stats_extra_stat: int = 0
+    de_stats_tail4: bytes = b"\x00\x00\x00\x00"
+    de_gangwars_tail28: bytes = b"\x00" * 28
+    de_briefs: list[tuple[bytes, bytes, tuple[int, ...]]] | None = None
+    de_has_searchlights: bool = False
+    de_searchlights_raw: bytes = b"\x00"
 
     @property
     def checksum_valid(self) -> bool:
+        if self.platform == "de":
+            return bool(self.de_seal_valid)
         return self.checksum_stored == self.checksum_computed
 
     @property

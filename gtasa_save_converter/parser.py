@@ -1,9 +1,8 @@
-"""Strict sequential binary parser for GTA: San Andreas save files (PC & Android)."""
+"""Strict sequential binary parser for GTA: San Andreas save files (Classic PC, Android & Definitive Edition)."""
 from __future__ import annotations
 
 import struct
 from pathlib import Path
-from typing import Literal
 
 from .constants import (
     ANDROID_BLOCK0_BODY_SIZE,
@@ -16,6 +15,18 @@ from .constants import (
     ANDROID_VERSION_IDS,
     BLOCK1_FIXED_MIDDLE_SIZE,
     BLOCK_TAG,
+    DE_GANGWARS_BODY_SIZE,
+    DE_MAGIC,
+    DE_OBJECT_BODY_SIZE,
+    DE_OTHER_GAME_REVISIONS,
+    DE_PED_BODY_SIZE,
+    DE_POOLS_GAP_SIZE,
+    DE_RADAR_BODY_SIZE,
+    DE_REVISION_41,
+    DE_SEAL_LENGTH,
+    DE_SEAL_OFFSET,
+    DE_SIMPLE_VARS_BODY_SIZE,
+    DE_STATS_BODY_SIZE,
     PC_BLOCK0_BODY_SIZE,
     PC_GANGWARS_BODY_SIZE,
     PC_OBJECT_BODY_SIZE,
@@ -27,6 +38,13 @@ from .constants import (
     RADAR_BLIP_SIZE,
     VEHICLE_IDS_BIKE_BMX_BOAT,
     VEHICLE_IDS_TRAIN,
+)
+from .de_container import (
+    DeContainerError,
+    decompress_ue_metadata,
+    default_seal_variant_for_revision,
+    detect_de_seal,
+    locate_de_sections,
 )
 from .models import (
     AndroidLayout,
@@ -78,9 +96,24 @@ def compute_checksum(data: bytes) -> int:
 
 
 def detect_platform(data: bytes) -> tuple[Platform, int | None]:
-    """Detect whether raw save bytes are classic PC or Mobile Android."""
+    """Detect whether raw save bytes are Classic PC, Classic Android, or Definitive Edition.
+
+    For Classic Android, the second tuple element is the Android format version (2/3/4).
+    For Definitive Edition, the second tuple element is the DE format revision (e.g. 41 or 33).
+    """
+    if len(data) >= 48 and data[:4] == DE_MAGIC:
+        rev = struct.unpack_from("<I", data, 4)[0]
+        if rev in DE_OTHER_GAME_REVISIONS:
+            raise SaveFormatError(
+                f"Detected {DE_OTHER_GAME_REVISIONS[rev]} save (revision {rev}); "
+                "only GTA: San Andreas saves are supported."
+            )
+        return "de", rev
+
     if len(data) < 500 or data[:5] != BLOCK_TAG:
-        raise SaveFormatError("File does not begin with GTA:SA 'BLOCK' signature.")
+        raise SaveFormatError(
+            "File does not begin with GTA:SA 'BLOCK' signature or Definitive Edition 00 FF 00 FF magic."
+        )
 
     ver_id = struct.unpack_from("<I", data, 5)[0]
     if data[317:322] == BLOCK_TAG:
@@ -89,7 +122,9 @@ def detect_platform(data: bytes) -> tuple[Platform, int | None]:
         android_ver = ANDROID_VERSION_IDS.get(ver_id, 4)
         return "android", android_ver
     if data[333:338] == BLOCK_TAG:
-        raise SaveFormatError("PS2 save file detected (Block 1 at 0x14D); only PC and Android saves are supported.")
+        raise SaveFormatError(
+            "PS2 save file detected (Block 1 at 0x14D); only Classic PC, Classic Android, and Definitive Edition saves are supported."
+        )
     raise SaveFormatError(
         f"Unrecognized save layout (size={len(data)}, version_id=0x{ver_id:08x}, no BLOCK marker at 0x13D or 0x1B1)."
     )
@@ -687,16 +722,520 @@ def _read_fixed_or_counted_blocks(
     return raw_blocks, radar_blips, gw_base, gw_ext, post_effects_raw, briefs
 
 
+def _parse_de_simple_vars(sec: bytes, header_key: bytes, timestamp_ticks: int) -> Block00SimpleVars:
+    if len(sec) < 4:
+        raise SaveFormatError("DE SIMPLE_VARIABLES section is truncated.")
+    (klen,) = struct.unpack_from("<I", sec, 0)
+    if klen < 1 or klen > 64 or 4 + klen + DE_SIMPLE_VARS_BODY_SIZE != len(sec):
+        raise SaveFormatError(
+            f"Unexpected DE SIMPLE_VARIABLES size {len(sec)} (key_len={klen}, expected {4 + klen + DE_SIMPLE_VARS_BODY_SIZE})."
+        )
+    raw_key = sec[4 : 4 + klen]
+    if raw_key != header_key:
+        raise SaveFormatError(f"DE SIMPLE_VARIABLES key {raw_key!r} does not match header key {header_key!r}.")
+    save_name = raw_key.split(b"\x00", 1)[0].decode("latin1")
+    body = sec[4 + klen :]
+
+    (ver_id,) = struct.unpack_from("<I", body, 0x00)
+    # Build canonical 180-byte common_middle (matching Classic PC +0x68..+0x11B / Android +0xCC..+0x17F)
+    cm = bytearray(180)
+    cm[0] = body[0x04]                           # m_MissionPackGame
+    cm[4:8] = body[0x05:0x09]                    # m_CurrLevel
+    cm[8:20] = body[0x09:0x15]                   # m_CameraPosition
+    cm[20:28] = body[0x15:0x1D]                  # m_MillisecondsPerGameMinute, m_LastClockTick
+    cm[28:38] = body[0x1D:0x27]                  # clock[5] + stored_clock[5]
+    cm[40] = 1 if struct.unpack_from("<I", body, 0x27)[0] else 0  # m_bHasPlayerCheated (4B UE bool)
+    cm[44:64] = body[0x2B:0x3F]                  # timers + frame counter
+    cm[64:70] = body[0x3F:0x45]                  # 3x i16 weather
+    cm[72:92] = body[0x45:0x59]                  # interp, weather_in_list, rain, car_zoom, ped_zoom
+    extra_cam_byte = body[0x59]                  # DE extra byte (0x02)
+    cm[92:96] = body[0x5A:0x5E]                  # m_CurrArea (interior)
+    cm[96] = 1 if struct.unpack_from("<I", body, 0x5E)[0] else 0  # m_InvertLook4Pad (4B UE bool)
+    cm[100:104] = body[0x62:0x66]                # m_ExtraColour
+    cm[104] = 1 if struct.unpack_from("<I", body, 0x66)[0] else 0  # m_ExtraColourOn (4B UE bool)
+    cm[108:112] = body[0x6A:0x6E]                # m_ExtraColourInter
+    cm[112:116] = body[0x6E:0x72]                # m_ExtraColourWeatherType
+    cm[116:120] = body[0x72:0x76]                # m_WaterConfiguration
+    cm[120] = 1 if struct.unpack_from("<I", body, 0x76)[0] else 0  # m_bLARiots (4B UE bool)
+    cm[121] = 1 if struct.unpack_from("<I", body, 0x7A)[0] else 0  # m_bLARiots_NoPoliceCars (4B UE bool)
+    cm[124:128] = body[0x7E:0x82]                # m_MaximumWantedLevel
+    cm[128:132] = body[0x82:0x86]                # m_nMaximumWantedLevel
+    cm[134] = 1                                  # m_nastyGame default when converting to Classic
+    mid_zero = body[0x86:0x9D]                   # 23 bytes
+
+    ciney_cam = body[0x9D]
+    de_prefs = body[0x9E:0xAD]                   # 15 bytes
+    (waypoint,) = struct.unpack_from("<I", body, 0xAD)
+    quit_help = 1 if struct.unpack_from("<I", body, 0xB1)[0] else 0
+    taxi_nitro = body[0xB5]
+    pimp = body[0xB6]
+    (cp_index,) = struct.unpack_from("<i", body, 0xB7)
+
+    return Block00SimpleVars(
+        version_id=ver_id,
+        save_name=save_name,
+        raw_save_name=raw_key,
+        common_middle=bytes(cm),
+        ciney_cam_help=ciney_cam,
+        waypoint_blip=waypoint,
+        quit_enter_car_help=quit_help,
+        taxi_nitro_cheat=taxi_nitro,
+        pimp_cheat=pimp,
+        cp_index=cp_index,
+        de_prefs_raw=de_prefs,
+        de_extra_cam_byte=extra_cam_byte,
+        de_mid_zero_block=mid_zero,
+        de_timestamp_ticks=timestamp_ticks,
+    )
+
+
+def _parse_de_scripts(sec: bytes) -> tuple[Block01Scripts, bool]:
+    cur = _Cursor(sec)
+    (var_space_size,) = cur.unpack("<I")
+    if var_space_size > 200_000 or var_space_size % 4 != 0:
+        raise SaveFormatError(f"Invalid DE ScriptSpace size: {var_space_size}")
+    script_space = cur.read(var_space_size)
+    fixed_middle = cur.read(BLOCK1_FIXED_MIDDLE_SIZE)
+    main_sz, largest_mis, n_mis, n_excl, max_loc, n_threads, save_state_type = cur.unpack("<IIHHIIi")
+
+    threads: list[ScriptThread] = []
+    has_mission_area = False
+    is_mission_save = False
+
+    for _ in range(n_threads):
+        handle, streamed_idx = cur.unpack("<Hi")
+        mission_code = None
+        mission_locals = None
+        if handle & 0x8000:
+            has_mission_area = True
+            if save_state_type == 0:
+                is_mission_save = True
+            mission_code = cur.read(69_000)
+            mission_locals = cur.read(4_096)
+
+        p_next, p_prev = cur.unpack("<II")
+        raw_name = cur.read(8)
+        name = raw_name.split(b"\x00", 1)[0].decode("latin1")
+        base_ip, cur_ip = cur.unpack("<II")
+        ret_stack = list(cur.unpack("<8I"))
+        stack_depth, stack_pad = cur.unpack("<HH")
+        locals_list = list(cur.unpack("<40i"))
+        timers = list(cur.unpack("<2I"))
+        flags_tail = cur.read(28)
+        (rel_ip,) = cur.unpack("<I")
+        rel_ret = list(cur.unpack("<8I"))
+
+        threads.append(
+            ScriptThread(
+                handle=handle,
+                streamed_script_index=streamed_idx,
+                p_next=p_next,
+                p_prev=p_prev,
+                name=name,
+                raw_name=raw_name,
+                base_ip=base_ip,
+                current_ip=cur_ip,
+                return_stack=ret_stack,
+                stack_depth=stack_depth,
+                locals=locals_list,
+                timers=timers,
+                flags_tail=flags_tail,
+                relative_ip=rel_ip,
+                relative_return_stack=rel_ret,
+                mission_code=mission_code,
+                mission_locals=mission_locals,
+                stack_depth_pad=stack_pad,
+            )
+        )
+
+    res_start = cur.pos
+    (res_count,) = cur.unpack("<H")
+    for _ in range(res_count):
+        _arr_entry, _script_idx, res_id, res_type = cur.unpack("<HHiH")
+        if res_type == 2 and 290 <= res_id <= 299:
+            (slen,) = cur.unpack("<i")
+            cur.read(slen)
+    res_mgr_raw = sec[res_start : cur.pos]
+
+    (is_odd_job,) = cur.unpack("<i")
+    if is_odd_job == 1:
+        is_mission_save = True
+    mission_text = None
+    mission_replay = None
+    if has_mission_area:
+        mission_text = cur.read(8)
+        (mission_replay,) = cur.unpack("<i")
+
+    if cur.pos != len(sec):
+        raise SaveFormatError(
+            f"DE SCRIPTS section has {len(sec) - cur.pos} unparsed trailing bytes (parsed {cur.pos}/{len(sec)})."
+        )
+
+    b1 = Block01Scripts(
+        var_space_size=var_space_size,
+        script_space=script_space,
+        fixed_middle=fixed_middle,
+        main_script_size=main_sz,
+        largest_mission_size=largest_mis,
+        mission_count=n_mis,
+        exclusive_mission_count=n_excl,
+        max_mission_locals=max_loc,
+        threads=threads,
+        save_game_state_type=save_state_type,
+        resource_manager_raw=res_mgr_raw,
+        is_odd_job=is_odd_job,
+        mission_text=mission_text,
+        mission_replay_setting=mission_replay,
+    )
+    return b1, is_mission_save
+
+
+def _parse_de_pools(sec: bytes, revision: int, is_mission_save: bool) -> Block02Pools:
+    cur = _Cursor(sec)
+    has_extra_entity_byte = revision >= DE_REVISION_41
+    (n_peds,) = cur.unpack("<I")
+    peds: list[SavedPed] = []
+
+    for _ in range(n_peds):
+        handle, model_id, ped_type = cur.unpack("<IiI")
+        special_name = cur.read(9) if 290 <= model_id <= 299 else None
+        (sz1,) = cur.unpack("<I")
+        if sz1 != DE_PED_BODY_SIZE:
+            raise SaveFormatError(f"Unexpected DE CPedSaveStructure size {sz1} (expected {DE_PED_BODY_SIZE}).")
+        body = cur.read(sz1)
+        extra_ped = cur.read(1)[0] if has_extra_entity_byte else 0
+
+        px, py, pz, heading, health, armor = struct.unpack_from("<6f", body, 0)
+        weapons_raw = body[24:388]
+        created_by, cur_weapon, area_code = body[388], struct.unpack_from("<b", body, 389)[0], body[390]
+        (last_enex,) = struct.unpack_from("<i", body, 392)
+        melee_combo, melee_flags = body[396], body[397]
+        ped_flags = body[400:420]
+        de_tail_56 = body[420:476]
+
+        player_ext_base = None
+        wanted_mult = 1.0
+        if ped_type == 0:
+            (sz2,) = cur.unpack("<I")
+            if sz2 != ANDROID_PLAYER_EXT_BODY_SIZE:
+                raise SaveFormatError(
+                    f"Unexpected DE PlayerExt size {sz2} (expected {ANDROID_PLAYER_EXT_BODY_SIZE})."
+                )
+            ext = cur.read(sz2)
+            player_ext_base = ext[:132]
+            (wanted_mult,) = struct.unpack_from("<f", ext, 132)
+
+        peds.append(
+            SavedPed(
+                handle=handle,
+                model_id=model_id,
+                ped_type=ped_type,
+                special_model_name=special_name,
+                pos=(px, py, pz),
+                heading=heading,
+                health=health,
+                armor=armor,
+                weapons_raw=weapons_raw,
+                created_by=created_by,
+                current_weapon=cur_weapon,
+                area_code=area_code,
+                last_entry_exit=last_enex,
+                melee_combo=melee_combo,
+                melee_flags=melee_flags,
+                ped_and_phys_flags=ped_flags,
+                player_ext_base=player_ext_base,
+                wanted_multiplier=wanted_mult,
+                de_tail_56=de_tail_56,
+                de_extra_byte=extra_ped,
+            )
+        )
+
+    # Vehicle pool
+    (n_veh,) = cur.unpack("<I")
+    veh_start = cur.pos
+    for _ in range(n_veh):
+        _pool_idx, model_id, vsz = cur.unpack("<iiI")
+        vbody = cur.read(vsz)
+        created_by = vbody[72] if len(vbody) > 72 else 0
+        if model_id not in VEHICLE_IDS_BIKE_BMX_BOAT and model_id not in VEHICLE_IDS_TRAIN:
+            cur.read(24)
+        if model_id in VEHICLE_IDS_TRAIN:
+            cur.read(1)
+            if created_by == 2:
+                cur.read(1)
+        # 5B DE vehicle field (1B + i32) + 36B driver & 8 passenger handles + optional rev41 trailing byte
+        cur.read(41 + (1 if has_extra_entity_byte else 0))
+    vehicles_raw = sec[veh_start : cur.pos]
+    veh_tail = cur.unpack("<4i")
+
+    gap22 = cur.read(DE_POOLS_GAP_SIZE)
+    (extra_pool_flag,) = struct.unpack_from("<I", gap22, 18)
+
+    if is_mission_save or extra_pool_flag != 0:
+        return Block02Pools(
+            peds=peds,
+            objects=[],
+            vehicle_count=n_veh,
+            vehicles_raw=vehicles_raw,
+            vehicle_tail_handles=veh_tail,
+            is_mission_save=is_mission_save or extra_pool_flag != 0,
+            de_pools_gap22=gap22,
+            de_is_autosave_pool=True,
+            de_autosave_post_gap_raw=sec[cur.pos :],
+        )
+
+    (n_objects,) = cur.unpack("<I")
+    objects: list[SavedObject] = []
+    for _ in range(n_objects):
+        handle, model_id, osz = cur.unpack("<IiI")
+        if osz != DE_OBJECT_BODY_SIZE:
+            raise SaveFormatError(
+                f"Unexpected DE CObjectSaveStructure size {osz} (expected {DE_OBJECT_BODY_SIZE})."
+            )
+        obody = cur.read(osz)
+        extra_obj = cur.read(1)[0] if has_extra_entity_byte else 0
+        head_32 = obody[:0x20]
+        ent_lo, ent_hi = struct.unpack_from("<II", obody, 0x20)
+        pad_28_29 = obody[0x28:0x2A]
+        (obj_flags,) = struct.unpack_from("<I", obody, 0x2A)
+        created_by = obody[0x2E]
+        col_dmg = obody[0x2F]
+        stored_col_dmg = obody[0x30]
+        phys_flags = obody[0x31]
+        (brain,) = struct.unpack_from("<h", obody, 0x32)
+        de_tail_36 = obody[52:88]
+        objects.append(
+            SavedObject(
+                handle=handle,
+                model_id=model_id,
+                head_32=head_32,
+                entity_flags_lo=ent_lo,
+                entity_flags_hi=ent_hi,
+                object_flags=obj_flags,
+                created_by=created_by,
+                col_damage_effect=col_dmg,
+                stored_col_damage_effect=stored_col_dmg,
+                physical_flags=phys_flags,
+                streamed_script_brain=brain,
+                de_tail_36=de_tail_36,
+                de_extra_byte=extra_obj,
+                de_pad_28_29=pad_28_29,
+            )
+        )
+
+    if cur.pos != len(sec):
+        raise SaveFormatError(
+            f"DE POOLS section has {len(sec) - cur.pos} unparsed trailing bytes (parsed {cur.pos}/{len(sec)})."
+        )
+
+    return Block02Pools(
+        peds=peds,
+        objects=objects,
+        vehicle_count=n_veh,
+        vehicles_raw=vehicles_raw,
+        vehicle_tail_handles=veh_tail,
+        is_mission_save=False,
+        de_pools_gap22=gap22,
+        de_is_autosave_pool=False,
+    )
+
+
+def _parse_de_save_bytes(data: bytes, revision: int) -> SavedSaveFile:
+    """Parse a GTA: San Andreas - The Definitive Edition save file (.sav / .slot / Switch)."""
+    if len(data) < 64:
+        raise SaveFormatError(f"DE save file too small ({len(data)} bytes).")
+
+    rev_repeat = struct.unpack_from("<I", data, 0x18)[0]
+    if rev_repeat != revision:
+        raise SaveFormatError(
+            f"DE header revision mismatch: +0x04={revision} vs +0x18={rev_repeat}."
+        )
+    (timestamp_ticks,) = struct.unpack_from("<q", data, 0x1C)
+    (key_len,) = struct.unpack_from("<I", data, 0x24)
+    if key_len < 1 or key_len > 64 or 0x28 + key_len + 8 > len(data):
+        raise SaveFormatError(f"Invalid DE header mission key length {key_len}.")
+    header_key = data[0x28 : 0x28 + key_len]
+    if header_key[-1] != 0:
+        raise SaveFormatError("DE header mission key is not NUL-terminated.")
+
+    ext_off = 0x28 + key_len
+    rev_ext1, rev_ext2 = struct.unpack_from("<II", data, ext_off)
+    if rev_ext1 != revision or rev_ext2 != revision:
+        raise SaveFormatError(
+            f"Unexpected DE San Andreas header extension ({rev_ext1}, {rev_ext2}); expected ({revision}, {revision})."
+        )
+    sections_start = ext_off + 8
+
+    seal_stored = data[DE_SEAL_OFFSET : DE_SEAL_OFFSET + DE_SEAL_LENGTH]
+    detected_variant = detect_de_seal(data)
+    seal_valid = detected_variant is not None
+    seal_variant = detected_variant or default_seal_variant_for_revision(revision)
+
+    try:
+        secs = locate_de_sections(data, sections_start)
+    except DeContainerError as exc:
+        raise SaveFormatError(str(exc)) from exc
+
+    def _sec(name: str) -> bytes:
+        s, e = secs[name]
+        return data[s:e]
+
+    # Validate METADATA container decompression so verify catches corrupt metadata too
+    meta_raw = _sec("METADATA")
+    try:
+        decompress_ue_metadata(meta_raw)
+    except DeContainerError as exc:
+        raise SaveFormatError(str(exc)) from exc
+
+    b0 = _parse_de_simple_vars(_sec("SIMPLE_VARIABLES"), header_key, timestamp_ticks)
+    b1, is_mission_save = _parse_de_scripts(_sec("SCRIPTS"))
+    b2 = _parse_de_pools(_sec("POOLS"), revision, is_mission_save)
+
+    # Passthrough blocks identical to Classic PC/Android
+    sec_to_block = {
+        "GARAGES": 3,
+        "GAMELOGIC": 4,
+        "PATHS": 5,
+        "PICKUPS": 6,
+        "RESTART": 8,
+        "ZONES": 10,
+        "GANGS": 11,
+        "CARGENERATORS": 12,
+        "PLAYERINFO": 15,
+        "SETPIECES": 17,
+        "STREAMING": 18,
+        "PEDTYPE": 19,
+        "TAGS": 20,
+        "IPLS": 21,
+        "SHOPPING": 22,
+        "STUNTJUMPS": 24,
+        "ENTRYEXIT": 25,
+        "RADIO": 26,
+        "USER_3DMARKERS": 27,
+    }
+    raw_blocks: dict[int, bytes] = {7: b"", 13: b"", 14: b""}
+    for name, blk_idx in sec_to_block.items():
+        raw_blocks[blk_idx] = _sec(name)
+
+    # RADAR (10,002 B = 250 * 40B + 2B tail)
+    radar_sec = _sec("RADAR")
+    if len(radar_sec) != DE_RADAR_BODY_SIZE:
+        raise SaveFormatError(f"Unexpected DE RADAR size {len(radar_sec)} (expected {DE_RADAR_BODY_SIZE}).")
+    radar_blips = [radar_sec[i * RADAR_BLIP_SIZE : (i + 1) * RADAR_BLIP_SIZE] for i in range(ANDROID_RADAR_BLIPS_V4)]
+    de_radar_tail2 = radar_sec[ANDROID_RADAR_BLIPS_V4 * RADAR_BLIP_SIZE :]
+    raw_blocks[9] = radar_sec[: ANDROID_RADAR_BLIPS_V4 * RADAR_BLIP_SIZE]
+
+    # STATS (1,948 B -> canonical 1,940 B + extra int stat 343 + 4B tail)
+    stats_sec = _sec("STATS")
+    if len(stats_sec) != DE_STATS_BODY_SIZE:
+        raise SaveFormatError(f"Unexpected DE STATS size {len(stats_sec)} (expected {DE_STATS_BODY_SIZE}).")
+    (de_stats_extra_stat,) = struct.unpack_from("<i", stats_sec, 0x4C4)
+    de_stats_tail4 = stats_sec[0x798:0x79C]
+    raw_blocks[16] = stats_sec[:0x4C4] + stats_sec[0x4C8:0x798]
+
+    # GANGWARS (128 B = u32(124) + 88B base + 8B mobile ext + 28B DE tail)
+    gw_sec = _sec("GANGWARS")
+    if len(gw_sec) < 4:
+        raise SaveFormatError("DE GANGWARS section is truncated.")
+    (gw_sz,) = struct.unpack_from("<I", gw_sec, 0)
+    if gw_sz != DE_GANGWARS_BODY_SIZE or len(gw_sec) != 4 + gw_sz:
+        raise SaveFormatError(
+            f"Unexpected DE GANGWARS size {len(gw_sec)} (inner={gw_sz}, expected {4 + DE_GANGWARS_BODY_SIZE})."
+        )
+    gw_body = gw_sec[4:]
+    gw_base = gw_body[:PC_GANGWARS_BODY_SIZE]
+    gw_ext = gw_body[PC_GANGWARS_BODY_SIZE : PC_GANGWARS_BODY_SIZE + 8]
+    de_gw_tail28 = gw_body[PC_GANGWARS_BODY_SIZE + 8 :]
+    raw_blocks[23] = gw_sec
+
+    # POSTEFFECTS (352 B = u32(348) + 348B)
+    pe_sec = _sec("POSTEFFECTS")
+    if len(pe_sec) < 4:
+        raise SaveFormatError("DE POSTEFFECTS section is truncated.")
+    (pe_sz,) = struct.unpack_from("<I", pe_sec, 0)
+    if pe_sz != ANDROID_POSTEFFECTS_BODY_SIZE or len(pe_sec) != 4 + pe_sz:
+        raise SaveFormatError(
+            f"Unexpected DE POSTEFFECTS size {len(pe_sec)} (inner={pe_sz}, expected {4 + ANDROID_POSTEFFECTS_BODY_SIZE})."
+        )
+    post_effects = pe_sec[4:]
+
+    # BRIEFS (20 entries: l1 + s1 + l2 + s2 + 6*i32 if l1 > 0 else i32 0)
+    br_sec = _sec("BRIEFS")
+    bcur = _Cursor(br_sec)
+    de_briefs: list[tuple[bytes, bytes, tuple[int, ...]]] = []
+    classic_briefs: list[tuple[bytes, tuple[int, ...]]] = []
+    for _ in range(20):
+        (l1,) = bcur.unpack("<i")
+        if l1 > 0:
+            if l1 > 128:
+                raise SaveFormatError(f"Invalid DE BRIEFS key length {l1}.")
+            s1 = bcur.read(l1)
+            (l2,) = bcur.unpack("<i")
+            if l2 < 0 or l2 > 128:
+                raise SaveFormatError(f"Invalid DE BRIEFS table length {l2}.")
+            s2 = bcur.read(l2)
+            nums = bcur.unpack("<6i")
+            de_briefs.append((s1, s2, nums))
+            classic_briefs.append((s1, nums))
+        else:
+            de_briefs.append((b"", b"", (-1, -1, -1, -1, -1, -1)))
+            classic_briefs.append((b"", (-1, -1, -1, -1, -1, -1)))
+    if bcur.pos != len(br_sec):
+        raise SaveFormatError(f"DE BRIEFS section has {len(br_sec) - bcur.pos} unparsed trailing bytes.")
+
+    has_searchlights = "SEARCHLIGHTS" in secs
+    searchlights_raw = _sec("SEARCHLIGHTS") if has_searchlights else b"\x00"
+
+    return SavedSaveFile(
+        platform="de",
+        pc_version=None,
+        android_layout=None,
+        android_format_version=None,
+        file_size=len(data),
+        checksum_stored=0,
+        checksum_computed=0,
+        block00=b0,
+        block01=b1,
+        block02=b2,
+        raw_blocks=raw_blocks,
+        radar_blips=radar_blips,
+        gang_wars_base=gw_base,
+        gang_wars_mobile_ext=gw_ext,
+        post_effects_raw=post_effects,
+        briefs=classic_briefs,
+        de_revision=revision,
+        de_seal_variant=seal_variant,
+        de_seal_stored=seal_stored,
+        de_seal_valid=seal_valid,
+        de_metadata_raw=meta_raw,
+        de_radar_tail2=de_radar_tail2,
+        de_stats_extra_stat=de_stats_extra_stat,
+        de_stats_tail4=de_stats_tail4,
+        de_gangwars_tail28=de_gw_tail28,
+        de_briefs=de_briefs,
+        de_has_searchlights=has_searchlights,
+        de_searchlights_raw=searchlights_raw,
+    )
+
+
 def parse_save_bytes(data: bytes) -> SavedSaveFile:
-    """Parse raw bytes of a PC or Android GTA: San Andreas save file."""
+    """Parse raw bytes of a Classic PC, Classic Android, or Definitive Edition GTA:SA save file."""
     # Tolerate trailing CRLF added by broken text-mode git checkouts/transfers of 195,000-byte Android saves
     if len(data) == 195_002 and data.endswith(b"\r\n"):
         data = data[:-2]
 
-    if len(data) < 512:
+    if len(data) < 64:
         raise SaveFormatError(f"File too small to be a GTA:SA save ({len(data)} bytes).")
 
-    platform, android_ver = detect_platform(data)
+    platform, plat_ver = detect_platform(data)
+    if platform == "de":
+        assert plat_ver is not None
+        return _parse_de_save_bytes(data, plat_ver)
+
+    if len(data) < 512:
+        raise SaveFormatError(f"File too small to be a Classic GTA:SA save ({len(data)} bytes).")
+
+    android_ver = plat_ver
     csum_stored = struct.unpack_from("<I", data, len(data) - 4)[0]
     csum_computed = compute_checksum(data)
 

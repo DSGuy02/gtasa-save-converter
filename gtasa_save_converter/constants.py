@@ -62,6 +62,83 @@ ANDROID_GANGWARS_BODY_SIZE = 96 # 0x60
 # Block 28 CPostEffects body size
 ANDROID_POSTEFFECTS_BODY_SIZE = 348
 
+# ---------------------------------------------------------------------------
+# GTA: San Andreas - The Definitive Edition (DE) format constants
+# ---------------------------------------------------------------------------
+
+DE_MAGIC = b"\x00\xff\x00\xff"
+DE_MAGIC_U32 = 0xFF00FF00
+DE_SEAL_OFFSET = 8
+DE_SEAL_LENGTH = 16
+DE_SEAL_PREFIX_LEN = 24
+
+DE_REVISION_41 = 41  # Nov 2024+ v1.112 / v1.0.113 unified PC & Mobile/Netflix
+DE_REVISION_33 = 33  # Launch / pre-Nov 2024 PC & Switch
+DE_SUPPORTED_REVISIONS = (DE_REVISION_41, DE_REVISION_33)
+
+DE_OTHER_GAME_REVISIONS = {
+    12: "GTA III: The Definitive Edition",
+    16: "GTA III: The Definitive Edition",
+    15: "GTA: Vice City - The Definitive Edition",
+}
+
+DE_VERSION_ID_R41 = 0x53A7E418
+DE_VERSION_ID_R33 = 0xF2E813F3
+
+DE_SIMPLE_VARS_BODY_SIZE = 187
+DE_VAR_SPACE_SIZE_R41 = 49_536  # 0xC180
+DE_VAR_SPACE_SIZE_R33 = 49_492  # 0xC154
+DE_MAIN_SIZE_R41 = 265_302      # 0x40C56
+DE_MAIN_SIZE_R33 = 264_906      # 0x40ACA
+
+DE_PED_BODY_SIZE = 476          # 420B Android base + 56B DE tail
+DE_PED_TAIL_SIZE = 56
+DE_OBJECT_BODY_SIZE = 88        # 52B Android v2.10 base + 36B DE tail
+DE_OBJECT_TAIL_SIZE = 36
+DE_POOLS_GAP_SIZE = 22
+DE_RADAR_BODY_SIZE = 10_002     # 250 * 40B + 2B tail (0x01, 0x00)
+CLASSIC_STATS_BODY_SIZE = 1_940
+DE_STATS_BODY_SIZE = 1_948      # +4B int stat #343 at 0x4C4, +4B tail at 0x798
+DE_GANGWARS_BODY_SIZE = 124     # 88B PC base + 8B mobile ext + 28B DE tail
+DE_GANGWARS_TAIL_SIZE = 28
+
+UE_PACKAGE_FILE_TAG = 0x9E2A83C1
+UE_COMPRESSION_CHUNK_SIZE = 0x20000
+# 100-ns ticks between 0001-01-01T00:00:00Z (Unreal FDateTime epoch) and 1970-01-01T00:00:00Z
+FDATETIME_UNIX_EPOCH_TICKS = 621_355_968_000_000_000
+
+DE_REQUIRED_SECTIONS = (
+    "SIMPLE_VARIABLES",
+    "METADATA",
+    "SCRIPTS",
+    "POOLS",
+    "GARAGES",
+    "GAMELOGIC",
+    "PATHS",
+    "PICKUPS",
+    "RESTART",
+    "RADAR",
+    "ZONES",
+    "GANGS",
+    "CARGENERATORS",
+    "PLAYERINFO",
+    "STATS",
+    "SETPIECES",
+    "STREAMING",
+    "PEDTYPE",
+    "TAGS",
+    "IPLS",
+    "SHOPPING",
+    "GANGWARS",
+    "STUNTJUMPS",
+    "ENTRYEXIT",
+    "RADIO",
+    "USER_3DMARKERS",
+    "POSTEFFECTS",
+    "BRIEFS",
+)
+DE_OPTIONAL_TAIL_SECTIONS = ("SEARCHLIGHTS",)
+
 # Vehicle model IDs without CDamageManager on Android (bikes, bicycles, boats, trains)
 VEHICLE_IDS_BIKE_BMX_BOAT = frozenset({
     # Bikes

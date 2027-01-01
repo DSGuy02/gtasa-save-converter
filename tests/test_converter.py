@@ -1,4 +1,4 @@
-"""Comprehensive tests for bidirectional GTA:SA save conversion (PC <-> Android).
+"""Comprehensive tests for bidirectional GTA:SA save conversion (Classic PC <-> Classic Android <-> Definitive Edition).
 
 Uses Python's built-in `unittest` so the entire project + test suite has zero external
 dependencies (`python3 -m unittest discover -s tests -v`), while remaining 100%
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import hashlib
 import json
 import os
 import struct
@@ -23,6 +24,15 @@ from gtasa_save_converter.constants import (
     ANDROID_RADAR_BLIPS_V4,
     ANDROID_VAR_SPACE_SIZE,
     ANDROID_VERSION_ID_V4,
+    DE_MAGIC,
+    DE_MAIN_SIZE_R33,
+    DE_MAIN_SIZE_R41,
+    DE_REVISION_33,
+    DE_REVISION_41,
+    DE_VAR_SPACE_SIZE_R33,
+    DE_VAR_SPACE_SIZE_R41,
+    DE_VERSION_ID_R33,
+    DE_VERSION_ID_R41,
     DEFAULT_PC_V1_VERSION_ID,
     DEFAULT_PC_V2_VERSION_ID,
     PC_FILE_SIZE,
@@ -34,13 +44,30 @@ from gtasa_save_converter.constants import (
 )
 from gtasa_save_converter.converter import (
     ConversionError,
+    convert_android_to_de,
     convert_android_to_pc,
+    convert_de_revision,
+    convert_de_to_android,
+    convert_de_to_pc,
     convert_pc_to_android,
+    convert_pc_to_de,
     convert_pc_version,
     convert_save_bytes,
     load_mappings,
 )
+from gtasa_save_converter.de_container import (
+    apply_de_seal,
+    compress_ue_metadata,
+    compute_de_seal,
+    datetime_to_fdatetime,
+    decompress_ue_metadata,
+    detect_de_seal,
+    fdatetime_to_datetime,
+    load_bundled_de_metadata,
+    parse_de_symbol_table,
+)
 from gtasa_save_converter.parser import SaveFormatError, compute_checksum, parse_save_bytes, parse_save_file
+from gtasa_save_converter.serializer import serialize_save_bytes
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CLI_BIN = PROJECT_ROOT / "bin" / "gtasa-convert"
@@ -48,6 +75,7 @@ USER_SAVES_DIR = Path(
     os.environ.get("GTASA_USER_SAVES_DIR", PROJECT_ROOT.parent.parent / "resources" / "GTA San Andreas User Files")
 )
 FIXTURES_DIR = Path(os.environ.get("GTASA_FIXTURES_DIR", PROJECT_ROOT / "fixtures"))
+DE_FIXTURES_DIR = Path(os.environ.get("GTASA_DE_FIXTURES_DIR", PROJECT_ROOT / "fixtures" / "de"))
 
 USER_PC_SAVES = sorted(USER_SAVES_DIR.glob("GTASAsf*.b")) if USER_SAVES_DIR.exists() else []
 SAMPLE_PC_SAVE = FIXTURES_DIR / "samples" / "valid_pc_save.b"
@@ -56,7 +84,14 @@ SAMPLE_ANDROID_V108 = FIXTURES_DIR / "samples" / "valid_android_save.b"
 ALL_PC_FIXTURES = USER_PC_SAVES + ([SAMPLE_PC_SAVE] if SAMPLE_PC_SAVE.exists() else [])
 HAS_ANDROID_SAMPLES = SAMPLE_ANDROID_V210.exists() and SAMPLE_ANDROID_V108.exists()
 
+DE_SF3 = DE_FIXTURES_DIR / "GTASAsf3.sav"
+DE_SF4 = DE_FIXTURES_DIR / "GTASAsf4.sav"
+DE_R41_AUTO = DE_FIXTURES_DIR / "clokyyyy" / "GTASA-revision41.sav"
+DE_R33_SF1 = DE_FIXTURES_DIR / "clokyyyy" / "GTASAsf1.sav"
+HAS_DE_SAMPLES = all(p.exists() for p in (DE_SF3, DE_SF4, DE_R41_AUTO, DE_R33_SF1))
+
 PASSTHROUGH_BLOCKS = (3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27)
+DE_PASSTHROUGH_BLOCKS = (3, 4, 5, 6, 8, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27)
 
 
 class TestParsing(unittest.TestCase):
@@ -475,6 +510,448 @@ class TestCliEndToEnd(unittest.TestCase):
             )
             self.assertIn("5 converted, 0 skipped/failed", r_batch.stdout)
             self.assertEqual(len(list(batch_dir.glob("GTASAsf*.b"))), 5)
+
+
+class TestDeContainerAndParsing(unittest.TestCase):
+    def test_de_seal_variants_and_tamper_detection(self):
+        payload = bytearray(DE_MAGIC + struct.pack("<I", 41) + b"\x00" * 16 + b"SAMPLE_DE_BODY" * 20)
+        seal_inv = apply_de_seal(payload, "inverted")
+        self.assertEqual(detect_de_seal(payload), "inverted")
+        self.assertEqual(seal_inv, compute_de_seal(payload, "inverted"))
+
+        apply_de_seal(payload, "plain")
+        self.assertEqual(detect_de_seal(payload), "plain")
+
+        # Flipping any byte past offset 24 invalidates the seal
+        payload[-1] ^= 0x01
+        self.assertIsNone(detect_de_seal(payload))
+
+    def test_fdatetime_roundtrip(self):
+        dt = datetime.datetime(2026, 8, 15, 18, 42, 31, tzinfo=datetime.timezone.utc)
+        ticks = datetime_to_fdatetime(dt)
+        rt = fdatetime_to_datetime(ticks)
+        self.assertEqual(rt, dt)
+
+    def test_ue_metadata_compress_decompress_roundtrip(self):
+        sample = "//Globalvariables V2 2\nMAIN,PLAYER1,1,0,3,0\nMAIN,SCPLAYER,1,4,3,0\n//EndGlobalvariables\n" * 400
+        blob = compress_ue_metadata(sample, chunk_size=4096)
+        self.assertEqual(decompress_ue_metadata(blob), sample)
+
+    def test_bundled_de_metadata_r41_and_r33_integrity(self):
+        r41_raw = load_bundled_de_metadata(DE_REVISION_41)
+        self.assertEqual(
+            hashlib.sha256(r41_raw).hexdigest(),
+            "a6dbbf7fa392693e343a4980743d36b08e501ee9c103b98a1773575236be1e51",
+        )
+        sym41 = parse_de_symbol_table(decompress_ue_metadata(r41_raw), DE_VAR_SPACE_SIZE_R41, DE_MAIN_SIZE_R41)
+        self.assertEqual(sym41.global_count, 3652)
+        self.assertEqual(sym41.sync_point_count, 13289)
+        self.assertEqual(sym41.globals_by_key[("MAIN", "FLAG_PLAYER_ON_MISSION")][0], 0x668)
+
+        r33_raw = load_bundled_de_metadata(DE_REVISION_33)
+        sym33 = parse_de_symbol_table(decompress_ue_metadata(r33_raw), DE_VAR_SPACE_SIZE_R33, DE_MAIN_SIZE_R33)
+        self.assertEqual(sym33.global_count, 3641)
+        self.assertEqual(sym33.globals_by_key[("MAIN", "FLAG_PLAYER_ON_MISSION")][0], 0x668)
+
+    def test_reject_gta3_and_vice_city_de_saves(self):
+        for rev, expected_name in ((12, "GTA III"), (16, "GTA III"), (15, "Vice City")):
+            fake = DE_MAGIC + struct.pack("<I", rev) + b"\x00" * 80
+            with self.assertRaisesRegex(SaveFormatError, expected_name):
+                parse_save_bytes(fake)
+
+    @unittest.skipUnless(HAS_DE_SAMPLES, "DE save fixtures not found (set GTASA_DE_FIXTURES_DIR)")
+    def test_parse_and_bit_exact_roundtrip_all_de_saves(self):
+        cases = [
+            (DE_SF3, 41, "inverted", "RIOT_4", 4_071_035, 33, 76, False),
+            (DE_SF4, 41, "inverted", "RACE16", 2_884_118, 35, 77, False),
+            (DE_R41_AUTO, 41, "inverted", "ZERO_4", 1_147_035, 30, 0, True),
+            (DE_R33_SF1, 33, "plain", "HEIST_9", 5_015_918, 33, 80, False),
+        ]
+        for path, rev, seal_var, key, money, n_thr, n_obj, is_auto in cases:
+            with self.subTest(save=path.name):
+                raw = path.read_bytes()
+                save = parse_save_bytes(raw)
+                self.assertEqual(save.platform, "de")
+                self.assertEqual(save.de_revision, rev)
+                self.assertEqual(save.de_seal_variant, seal_var)
+                self.assertTrue(save.checksum_valid)
+                self.assertEqual(save.block00.save_name, key)
+                self.assertEqual(save.last_mission_key, key)
+                self.assertEqual(save.money, money)
+                self.assertEqual(len(save.block01.threads), n_thr)
+                self.assertEqual(len(save.block02.objects), n_obj)
+                self.assertEqual(save.block02.de_is_autosave_pool, is_auto)
+                # Exact bit-for-bit re-serialization including MD5 seal!
+                self.assertEqual(serialize_save_bytes(save), raw)
+
+    @unittest.skipUnless(HAS_DE_SAMPLES, "DE save fixtures not found (set GTASA_DE_FIXTURES_DIR)")
+    def test_corrupted_de_seal_flagged(self):
+        corrupted = bytearray(DE_SF3.read_bytes())
+        corrupted[10] ^= 0x55
+        parsed = parse_save_bytes(bytes(corrupted))
+        self.assertFalse(parsed.checksum_valid)
+        self.assertFalse(parsed.de_seal_valid)
+
+
+class TestDeConversions(unittest.TestCase):
+    @unittest.skipUnless(HAS_DE_SAMPLES, "DE save fixtures not found (set GTASA_DE_FIXTURES_DIR)")
+    def test_de_rev41_to_android_and_pc_and_back_to_de(self):
+        m = load_mappings()
+        cases = [
+            (DE_SF3, "RIOT_4", "End Of The Line"),
+            (DE_SF4, "RACE16", "Dam Rider"),
+        ]
+        for path, expected_key, expected_pc_title in cases:
+            with self.subTest(save=path.name):
+                orig = parse_save_file(path)
+
+                # DE rev 41 -> Classic Android v2.10
+                res_and = convert_de_to_android(orig, android_layout="2.10")
+                self.assertEqual(res_and.stats["ips_fallback"], 0)
+                mob = parse_save_bytes(res_and.raw_bytes)
+                self.assertEqual(mob.platform, "android")
+                self.assertTrue(mob.checksum_valid)
+                self.assertEqual(mob.block00.save_name, expected_key)
+                self.assertEqual(mob.money, orig.money)
+                self.assertEqual(len(mob.block02.objects), len(orig.block02.objects))
+                for blk in DE_PASSTHROUGH_BLOCKS:
+                    self.assertEqual(mob.raw_blocks[blk], orig.raw_blocks[blk], f"Block {blk} differed")
+
+                # DE rev 41 -> Classic PC v1.0
+                res_pc = convert_de_to_pc(orig, pc_version="1.0")
+                self.assertEqual(res_pc.stats["ips_fallback"], 0)
+                pc = parse_save_bytes(res_pc.raw_bytes)
+                self.assertEqual(pc.platform, "pc")
+                self.assertEqual(pc.pc_version, "1.0")
+                self.assertTrue(pc.checksum_valid)
+                self.assertEqual(pc.file_size, PC_FILE_SIZE)
+                self.assertEqual(pc.block00.save_name, expected_pc_title)
+                self.assertEqual(pc.money, orig.money)
+                self.assertFalse(any(t.name.lower() == "ms_skip" for t in pc.block01.threads))
+
+                # Classic Android -> back to DE rev 41 (round-trip!)
+                res_rt = convert_android_to_de(mob, de_revision=DE_REVISION_41)
+                self.assertEqual(res_rt.stats["ips_fallback"], 0)
+                rt = parse_save_bytes(res_rt.raw_bytes)
+                self.assertEqual(rt.platform, "de")
+                self.assertEqual(rt.de_revision, DE_REVISION_41)
+                self.assertEqual(rt.de_seal_variant, "inverted")
+                self.assertTrue(rt.checksum_valid)
+                self.assertEqual(rt.money, orig.money)
+                self.assertEqual(rt.block00.save_name, orig.block00.save_name)
+                self.assertEqual(rt.block00.game_time_ms, orig.block00.game_time_ms)
+                self.assertEqual(len(rt.block02.objects), len(orig.block02.objects))
+                self.assertEqual(
+                    [(t.name, t.relative_ip) for t in rt.block01.threads],
+                    [(t.name, t.relative_ip) for t in orig.block01.threads],
+                )
+                for mob_start, mob_end, delta in m["global_mob_to_de41_segments"]:
+                    # Skip ms_skip timer/static table which is refreshed from game_time_ms/overrides
+                    if 0x1798 <= mob_start <= 0x2CE0:
+                        continue
+                    de_start = mob_start + delta
+                    length = mob_end - mob_start + 4
+                    self.assertEqual(
+                        rt.block01.script_space[de_start : de_start + length],
+                        orig.block01.script_space[de_start : de_start + length],
+                    )
+                for blk in DE_PASSTHROUGH_BLOCKS:
+                    self.assertEqual(rt.raw_blocks[blk], orig.raw_blocks[blk])
+
+    @unittest.skipUnless(HAS_DE_SAMPLES, "DE save fixtures not found (set GTASA_DE_FIXTURES_DIR)")
+    def test_de_rev33_to_rev41_and_back_lossless(self):
+        m = load_mappings()
+        orig33 = parse_save_file(DE_R33_SF1)
+        sf3_41 = parse_save_file(DE_SF3)
+        sf3_ips = {t.name.lower(): t.relative_ip for t in sf3_41.block01.threads}
+
+        # rev 33 -> rev 41
+        res41 = convert_de_revision(orig33, target_revision=DE_REVISION_41)
+        self.assertEqual(res41.warnings, [])
+        conv41 = parse_save_bytes(res41.raw_bytes)
+        self.assertEqual(conv41.de_revision, DE_REVISION_41)
+        self.assertEqual(conv41.de_seal_variant, "inverted")
+        self.assertTrue(conv41.checksum_valid)
+        self.assertTrue(conv41.de_has_searchlights)
+        self.assertEqual(conv41.block00.version_id, DE_VERSION_ID_R41)
+        self.assertEqual(conv41.block01.var_space_size, DE_VAR_SPACE_SIZE_R41)
+        self.assertEqual(conv41.block01.main_script_size, DE_MAIN_SIZE_R41)
+
+        # Every single one of the 33 threads in sf1 must match sf3's EXACT rev 41 saved IP!
+        for thr in conv41.block01.threads:
+            if thr.name.lower() in sf3_ips:
+                self.assertEqual(thr.relative_ip, sf3_ips[thr.name.lower()], f"IP mismatch for {thr.name}")
+
+        # rev 41 -> back to rev 33
+        res33_rt = convert_de_revision(conv41, target_revision=DE_REVISION_33)
+        self.assertEqual(res33_rt.warnings, [])
+        rt33 = parse_save_bytes(res33_rt.raw_bytes)
+        self.assertEqual(rt33.de_revision, DE_REVISION_33)
+        self.assertEqual(rt33.de_seal_variant, "plain")
+        self.assertTrue(rt33.checksum_valid)
+        self.assertFalse(rt33.de_has_searchlights)
+        self.assertEqual(rt33.block00.version_id, DE_VERSION_ID_R33)
+        self.assertEqual(
+            [(t.name, t.relative_ip) for t in rt33.block01.threads],
+            [(t.name, t.relative_ip) for t in orig33.block01.threads],
+        )
+        for s33, e33, _ in m["global_de33_to_de41_segments"]:
+            length = e33 - s33 + 4
+            self.assertEqual(
+                rt33.block01.script_space[s33 : s33 + length],
+                orig33.block01.script_space[s33 : s33 + length],
+            )
+        for blk in DE_PASSTHROUGH_BLOCKS:
+            self.assertEqual(rt33.raw_blocks[blk], orig33.raw_blocks[blk])
+
+    @unittest.skipUnless(ALL_PC_FIXTURES, "PC save fixtures not found (set GTASA_USER_SAVES_DIR)")
+    def test_classic_pc_to_de_r41_and_r33_and_back_to_pc(self):
+        m = load_mappings()
+        for rev in (DE_REVISION_41, DE_REVISION_33):
+            for save_path in ALL_PC_FIXTURES:
+                with self.subTest(save=save_path.name, rev=rev):
+                    orig_pc = parse_save_file(save_path)
+                    res_de = convert_pc_to_de(orig_pc, de_revision=rev)
+                    self.assertEqual(res_de.warnings, [])
+                    self.assertEqual(res_de.stats["ips_fallback"], 0)
+                    de_save = parse_save_bytes(res_de.raw_bytes)
+                    self.assertEqual(de_save.platform, "de")
+                    self.assertEqual(de_save.de_revision, rev)
+                    self.assertEqual(de_save.de_seal_variant, "inverted" if rev == 41 else "plain")
+                    self.assertTrue(de_save.checksum_valid)
+                    self.assertEqual(de_save.money, orig_pc.money)
+                    self.assertEqual(de_save.block00.save_name, orig_pc.last_mission_key)
+                    self.assertEqual(len(de_save.block02.objects), len(orig_pc.block02.objects))
+
+                    # Round-trip DE -> Classic PC v1.0!
+                    res_pc_rt = convert_de_to_pc(de_save, pc_version="1.0")
+                    self.assertEqual(res_pc_rt.warnings, [])
+                    self.assertEqual(res_pc_rt.stats["ips_fallback"], 0)
+                    rt_pc = parse_save_bytes(res_pc_rt.raw_bytes)
+                    self.assertTrue(rt_pc.checksum_valid)
+                    self.assertEqual(rt_pc.money, orig_pc.money)
+                    self.assertEqual(rt_pc.block00.save_name.lower(), orig_pc.block00.save_name.lower())
+                    self.assertEqual(
+                        [(t.name, t.relative_ip, t.locals) for t in rt_pc.block01.threads],
+                        [(t.name, t.relative_ip, t.locals) for t in orig_pc.block01.threads],
+                    )
+                    # Verify 100% of PC global cells that exist in DE round-trip bit-for-bit!
+                    de_segs = m["global_mob_to_de41_segments"] if rev == DE_REVISION_41 else m["global_mob_to_de33_segments"]
+                    mob_in_de = {off for ms, me, _ in de_segs for off in range(ms, me + 1, 4)}
+                    checked_cells = 0
+                    for pc_start, pc_end, delta in m["global_segments"]:
+                        for off in range(pc_start, pc_end + 1, 4):
+                            if (off + delta) not in mob_in_de:
+                                continue
+                            self.assertEqual(
+                                rt_pc.block01.script_space[off : off + 4],
+                                orig_pc.block01.script_space[off : off + 4],
+                                f"PC global mismatch at 0x{off:x}",
+                            )
+                            checked_cells += 1
+                    self.assertGreaterEqual(checked_cells, 10_880)
+                    for blk in PASSTHROUGH_BLOCKS:
+                        self.assertEqual(rt_pc.raw_blocks[blk], orig_pc.raw_blocks[blk])
+
+    @unittest.skipUnless(HAS_ANDROID_SAMPLES, "Android sample fixtures not found (set GTASA_FIXTURES_DIR)")
+    def test_classic_android_to_de_r41_and_back_to_android(self):
+        for path in (SAMPLE_ANDROID_V210, SAMPLE_ANDROID_V108):
+            with self.subTest(save=path.name):
+                orig = parse_save_file(path)
+                res_de = convert_android_to_de(orig, de_revision=DE_REVISION_41)
+                self.assertEqual(res_de.warnings, [])
+                self.assertEqual(res_de.stats["ips_fallback"], 0)
+                de_save = parse_save_bytes(res_de.raw_bytes)
+                self.assertTrue(de_save.checksum_valid)
+                self.assertEqual(de_save.money, orig.money)
+
+                res_rt = convert_de_to_android(de_save, android_layout=orig.android_layout or "2.10")
+                self.assertEqual(res_rt.warnings, [])
+                self.assertEqual(res_rt.stats["ips_fallback"], 0)
+                rt = parse_save_bytes(res_rt.raw_bytes)
+                self.assertTrue(rt.checksum_valid)
+                self.assertEqual(rt.block00.save_name, orig.block00.save_name)
+                self.assertEqual(
+                    [(t.name, t.relative_ip) for t in rt.block01.threads],
+                    [(t.name, t.relative_ip) for t in orig.block01.threads],
+                )
+
+    @unittest.skipUnless(
+        HAS_DE_SAMPLES and bool(ALL_PC_FIXTURES),
+        "DE + PC fixtures required (set GTASA_DE_FIXTURES_DIR & GTASA_USER_SAVES_DIR)",
+    )
+    def test_de_template_adaptation_including_synthetic_future_revision(self):
+        pc_save = parse_save_file(ALL_PC_FIXTURES[0])
+
+        # 1. Adapt using real rev 33 save as template
+        res_t33 = convert_pc_to_de(pc_save, de_template=DE_R33_SF1)
+        out_t33 = parse_save_bytes(res_t33.raw_bytes)
+        self.assertEqual(out_t33.de_revision, DE_REVISION_33)
+        self.assertEqual(out_t33.de_seal_variant, "plain")
+        self.assertTrue(out_t33.checksum_valid)
+
+        # 2. Construct a synthetic future rev 42 DE template (shifted +16B varSpace and +100B mainSize)
+        #    to verify dynamic symbol-table & label-anchor remapping for unseen DE builds!
+        base41 = parse_save_file(DE_SF3)
+        synth42 = copy.deepcopy(base41)
+        synth42.de_revision = 42
+        synth42.block01.var_space_size = DE_VAR_SPACE_SIZE_R41 + 16
+        synth42.block01.script_space = base41.block01.script_space + b"\x00" * 16
+        synth42.block01.main_script_size = DE_MAIN_SIZE_R41 + 100
+        meta41_text = decompress_ue_metadata(base41.de_metadata_raw)
+        # Shift every //Globalvariables index >= 2000 by +16 and every //Labels MAIN addr >= 80000 by +100
+        shifted_lines = []
+        sec = None
+        for line in meta41_text.splitlines():
+            if line.startswith("//Globalvariables"):
+                sec = "G"
+            elif line.startswith("//EndGlobalvariables"):
+                sec = None
+            elif line.startswith("//Labels"):
+                sec = "L"
+            elif line.startswith("//EndLabels"):
+                sec = None
+            elif sec == "G" and not line.startswith("//"):
+                parts = line.split(",")
+                if len(parts) >= 5 and parts[3].isdigit():
+                    idx = int(parts[3])
+                    if idx >= 2000:
+                        parts[3] = str(idx + 16)
+                        line = ",".join(parts)
+            elif sec == "L" and not line.startswith("//"):
+                parts = line.split(",")
+                if len(parts) == 3 and parts[2].isdigit():
+                    addr = int(parts[2])
+                    if 80000 <= addr < DE_MAIN_SIZE_R41:
+                        parts[2] = str(addr + 100)
+                        line = ",".join(parts)
+            shifted_lines.append(line)
+        synth42.de_metadata_raw = compress_ue_metadata("\n".join(shifted_lines) + "\n")
+        synth42_bytes = serialize_save_bytes(synth42)
+        synth42_parsed = parse_save_bytes(synth42_bytes)
+        self.assertTrue(synth42_parsed.checksum_valid)
+
+        # Convert Classic PC -> synthetic rev 42 via --de-template, then rev 42 -> Classic PC!
+        res42 = convert_pc_to_de(pc_save, de_template=synth42_parsed)
+        out42 = parse_save_bytes(res42.raw_bytes)
+        self.assertEqual(out42.de_revision, 42)
+        self.assertEqual(out42.block01.var_space_size, DE_VAR_SPACE_SIZE_R41 + 16)
+        self.assertTrue(out42.checksum_valid)
+
+        rt_pc = parse_save_bytes(convert_de_to_pc(out42, pc_version="1.0").raw_bytes)
+        self.assertTrue(rt_pc.checksum_valid)
+        self.assertEqual(rt_pc.money, pc_save.money)
+        self.assertEqual(
+            [(t.name, t.relative_ip) for t in rt_pc.block01.threads],
+            [(t.name, t.relative_ip) for t in pc_save.block01.threads],
+        )
+
+    @unittest.skipUnless(HAS_DE_SAMPLES, "DE save fixtures not found (set GTASA_DE_FIXTURES_DIR)")
+    def test_de_autosave_rejected_for_classic_but_reseals_losslessly(self):
+        auto = parse_save_file(DE_R41_AUTO)
+        self.assertTrue(auto.block02.de_is_autosave_pool)
+        with self.assertRaisesRegex(ConversionError, "autosave"):
+            convert_de_to_pc(auto)
+        with self.assertRaisesRegex(ConversionError, "autosave"):
+            convert_de_to_android(auto)
+        with self.assertRaisesRegex(ConversionError, "autosave"):
+            convert_de_revision(auto, target_revision=DE_REVISION_33)
+
+        # Same-revision re-seal succeeds bit-identically!
+        res_same = convert_de_revision(auto, target_revision=DE_REVISION_41)
+        self.assertEqual(res_same.raw_bytes, DE_R41_AUTO.read_bytes())
+
+
+class TestDeCliEndToEnd(unittest.TestCase):
+    @unittest.skipUnless(
+        HAS_DE_SAMPLES and bool(USER_PC_SAVES),
+        "DE + PC fixtures required (set GTASA_DE_FIXTURES_DIR & GTASA_USER_SAVES_DIR)",
+    )
+    def test_cli_de_inspect_verify_convert_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # inspect --json on DE rev 41 save
+            r = subprocess.run(
+                [str(CLI_BIN), "inspect", "--json", str(DE_SF3)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            info = json.loads(r.stdout)
+            self.assertEqual(info["platform"], "de")
+            self.assertEqual(info["de_revision"], 41)
+            self.assertEqual(info["de_seal_variant"], "inverted")
+            self.assertTrue(info["checksum_valid"])
+            self.assertEqual(info["money"], 4_071_035)
+            self.assertEqual(info["de_metadata_symbols"]["globals"], 3652)
+
+            # verify valid DE saves
+            r_ver = subprocess.run(
+                [str(CLI_BIN), "verify", str(DE_SF3), str(DE_R33_SF1)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r_ver.stdout.count("[OK"), 2)
+
+            # verify detects tampered DE seal with non-zero exit code
+            bad_de = tmp_path / "bad.sav"
+            raw_bad = bytearray(DE_SF3.read_bytes())
+            raw_bad[12] ^= 0xFF
+            bad_de.write_bytes(raw_bad)
+            r_bad = subprocess.run([str(CLI_BIN), "verify", str(bad_de)], capture_output=True, text=True)
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("BAD_SEAL", r_bad.stdout)
+
+            # convert PC -> DE rev 41 -> Classic PC via CLI
+            out_de = tmp_path / "GTASAsf1.sav"
+            subprocess.run(
+                [str(CLI_BIN), "convert", str(USER_PC_SAVES[0]), str(out_de), "--to", "de", "-v"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out_pc = tmp_path / "GTASAsf1_rt.b"
+            subprocess.run(
+                [str(CLI_BIN), "convert", str(out_de), str(out_pc), "--to", "pc"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(out_pc.stat().st_size, PC_FILE_SIZE)
+
+            # batch convert all 5 PC saves -> DE Switch extensionless files!
+            switch_dir = tmp_path / "switch_out"
+            r_batch = subprocess.run(
+                [
+                    str(CLI_BIN),
+                    "batch",
+                    str(USER_SAVES_DIR),
+                    str(switch_dir),
+                    "--to",
+                    "de",
+                    "--de-extension",
+                    "none",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("5 converted, 0 skipped/failed", r_batch.stdout)
+            switch_files = sorted(switch_dir.iterdir())
+            self.assertEqual([f.name for f in switch_files], [f"GTASAsf{i}" for i in range(1, 6)])
+
+            # batch auto-detect extensionless Switch saves -> Classic Android .b!
+            and_dir = tmp_path / "android_out"
+            r_batch2 = subprocess.run(
+                [str(CLI_BIN), "batch", str(switch_dir), str(and_dir), "--to", "android"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("5 converted, 0 skipped/failed", r_batch2.stdout)
+            self.assertEqual([f.name for f in sorted(and_dir.iterdir())], [f"GTASAsf{i}.b" for i in range(1, 6)])
 
 
 if __name__ == "__main__":

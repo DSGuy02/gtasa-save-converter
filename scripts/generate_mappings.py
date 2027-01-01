@@ -2,7 +2,8 @@
 """
 Reproducible mapping table generator for gtasa-save-converter.
 
-Generates `gtasa_save_converter/data/mappings.json` from vanilla game assets:
+Generates `gtasa_save_converter/data/mappings.json` (and optional DE METADATA blobs
+`de_metadata_r41.bin` / `de_metadata_r33.bin`) from vanilla game assets:
   - PC v1.0 main.scm (3,079,599 B, varSpace=43808, mainSize=0x2F662)
   - PC v2.0 main.scm (3,079,744 B, varSpace=43808, mainSize=0x2F64D)
   - PC script.img (79 streamed scripts)
@@ -11,6 +12,8 @@ Generates `gtasa_save_converter/data/mappings.json` from vanilla game assets:
   - Sanny Builder opcode definitions (sa.json, sa_mobile.json)
   - american.gxt (for GXT mission key <-> English save title translation)
   - Reference Android save(s) for verifying Mobile-only startup globals & CPostEffects defaults
+  - Optional `--de-assets` directory containing reference Definitive Edition saves
+    (rev 41 + rev 33) to generate Definitive Edition global/IP mappings & METADATA blobs.
 """
 from __future__ import annotations
 
@@ -390,6 +393,478 @@ def build_clean_post_effects_default(ref_android_path: Path) -> bytes:
     return bytes(raw)
 
 
+# ---------------------------------------------------------------------------
+# Definitive Edition (rev 33 & rev 41) mapping generation
+# ---------------------------------------------------------------------------
+
+_DE_SECTION_NAMES = [
+    "SIMPLE_VARIABLES", "METADATA", "SCRIPTS", "POOLS", "GARAGES", "GAMELOGIC",
+    "PATHS", "PICKUPS", "RESTART", "RADAR", "ZONES", "GANGS", "CARGENERATORS",
+    "PLAYERINFO", "STATS", "SETPIECES", "STREAMING", "PEDTYPE", "TAGS", "IPLS",
+    "SHOPPING", "GANGWARS", "STUNTJUMPS", "ENTRYEXIT", "RADIO", "USER_3DMARKERS",
+    "POSTEFFECTS", "BRIEFS", "SEARCHLIGHTS",
+]
+
+
+def _extract_de_sections(raw: bytes) -> dict[str, bytes]:
+    found = []
+    pos = 0
+    for name in _DE_SECTION_NAMES:
+        tag = struct.pack("<I", len(name) + 1) + name.encode("ascii") + b"\x00"
+        idx = raw.find(tag, pos)
+        if idx >= 0:
+            found.append((name, idx, idx + len(tag)))
+            pos = idx + len(tag)
+    return {
+        nm: raw[st : (found[k + 1][1] if k + 1 < len(found) else len(raw))]
+        for k, (nm, _, st) in enumerate(found)
+    }
+
+
+def _decode_de_metadata(meta_sec: bytes) -> str:
+    plen = struct.unpack_from("<I", meta_sec, 0)[0]
+    p = 4
+    end = 4 + plen
+    out = bytearray()
+    while p < end:
+        tag, chunk, _csum, usum = struct.unpack_from("<qqqq", meta_sec, p)
+        assert tag == 0x9E2A83C1, f"Bad Unreal metadata tag 0x{tag:x}"
+        n = (usum + chunk - 1) // chunk
+        infos = [struct.unpack_from("<qq", meta_sec, p + 32 + 16 * i) for i in range(n)]
+        p += 32 + 16 * n
+        for cs, us in infos:
+            blk = zlib.decompress(meta_sec[p : p + cs])
+            assert len(blk) == us
+            out.extend(blk)
+            p += cs
+    tlen = struct.unpack_from("<I", out, 0)[0]
+    return bytes(out[4 : 4 + tlen]).decode("latin-1")
+
+
+def _parse_de_metadata(text: str, total_space: int):
+    globs = []
+    labels: dict[str, int] = {}
+    syncs: list[tuple[str, int]] = []
+    sec = None
+    for line in text.splitlines():
+        if line.startswith("//Globalvariables"):
+            sec = "G"
+            continue
+        if line.startswith("//EndGlobalvariables"):
+            sec = None
+            continue
+        if line.startswith("//Labels"):
+            sec = "L"
+            continue
+        if line.startswith("//EndLabels"):
+            sec = None
+            continue
+        if line.startswith("//SyncPoints"):
+            sec = "S"
+            continue
+        if line.startswith("//EndSyncPoints"):
+            sec = None
+            continue
+        if not line or line.startswith("//"):
+            continue
+        parts = line.split(",")
+        if sec == "G" and len(parts) >= 5:
+            try:
+                globs.append((parts[0], parts[1], int(parts[2]), int(parts[3]), int(parts[4])))
+            except ValueError:
+                pass
+        elif sec == "L" and len(parts) == 3:
+            try:
+                labels[parts[0]] = int(parts[2])
+            except ValueError:
+                pass
+        elif sec == "S" and len(parts) == 2:
+            try:
+                syncs.append((parts[0], int(parts[1])))
+            except ValueError:
+                pass
+    globs.sort(key=lambda x: x[3])
+    gout = []
+    for j, (sc, nm, _cnt, idx, _u) in enumerate(globs):
+        nxt = globs[j + 1][3] if j + 1 < len(globs) else (total_space - 8)
+        gout.append((sc, nm, idx + 8, (nxt - idx) // 4))
+    return gout, labels, syncs
+
+
+def _pack_segments(mapping: dict[int, int]) -> list[list[int]]:
+    prev_v = -1
+    seen = set()
+    segs: list[list[int]] = []
+    for k in sorted(mapping):
+        v = mapping[k]
+        assert v > prev_v, f"Non-monotonic map at 0x{k:x} -> 0x{v:x} (prev 0x{prev_v:x})"
+        assert v not in seen, f"Duplicate target 0x{v:x} at 0x{k:x}"
+        seen.add(v)
+        prev_v = v
+        d = v - k
+        if segs and segs[-1][2] == d and segs[-1][1] + 4 == k:
+            segs[-1][1] = k
+        else:
+            segs.append([k, k, d])
+    return segs
+
+
+def generate_de_mappings(
+    de_assets: Path,
+    out_data_dir: Path,
+    mb_main: list,
+    mb_missions: list,
+    mb_streamed: dict[str, list],
+    mb_th: list,
+    and_base_space: bytes,
+    and_val_space: bytes,
+    mobile_startup_globals: list[list[int]],
+) -> dict:
+    """Build verified DE rev 33 & rev 41 global/IP tables and emit verbatim METADATA blobs."""
+    sf3_raw = (de_assets / "GTASAsf3.sav").read_bytes()
+    sf4_raw = (de_assets / "GTASAsf4.sav").read_bytes()
+    r41_raw = (de_assets / "clokyyyy" / "GTASA-revision41.sav").read_bytes()
+    sf1_raw = (de_assets / "clokyyyy" / "GTASAsf1.sav").read_bytes()
+
+    sf3 = _extract_de_sections(sf3_raw)
+    sf4 = _extract_de_sections(sf4_raw)
+    r41 = _extract_de_sections(r41_raw)
+    sf1 = _extract_de_sections(sf1_raw)
+
+    # Emit exact verbatim METADATA blobs (preserves official SHA-256 fingerprints!)
+    out_data_dir.mkdir(parents=True, exist_ok=True)
+    (out_data_dir / "de_metadata_r41.bin").write_bytes(sf3["METADATA"])
+    (out_data_dir / "de_metadata_r33.bin").write_bytes(sf1["METADATA"])
+    print(
+        f"Wrote verbatim DE METADATA blobs: r41={len(sf3['METADATA']):,} B, r33={len(sf1['METADATA']):,} B"
+    )
+
+    vs41 = struct.unpack_from("<I", sf3["SCRIPTS"], 0)[0]
+    vs33 = struct.unpack_from("<I", sf1["SCRIPTS"], 0)[0]
+    assert vs41 == 49536 and vs33 == 49492
+
+    g41, lbl41, sp41 = _parse_de_metadata(_decode_de_metadata(sf3["METADATA"]), vs41)
+    g33, lbl33, _ = _parse_de_metadata(_decode_de_metadata(sf1["METADATA"]), vs33)
+
+    # 1. Exact DE33 <-> DE41 global mapping directly from METADATA symbol names
+    def _vmap(g):
+        return {
+            (sc, nm[12:] if nm.startswith("UNUSED_GVAR_") else nm): (off, nc)
+            for sc, nm, off, nc in g
+        }
+
+    vm33, vm41 = _vmap(g33), _vmap(g41)
+    map33_41: dict[int, int] = {}
+    for key in sorted(set(vm33) & set(vm41), key=lambda k: vm33[k][0]):
+        o33, c33 = vm33[key]
+        o41, c41 = vm41[key]
+        for i in range(min(c33, c41)):
+            map33_41[o33 + 4 * i] = o41 + 4 * i
+    segs_33_to_41 = _pack_segments(map33_41)
+    print(f"Verified DE33 -> DE41 global map: {len(map33_41)} cells in {len(segs_33_to_41)} exact symbol segments")
+
+    # 2. Whole-variable DP for Classic Android (49,212 B) -> DE33 (49,492 B)
+    sf3_sp = sf3["SCRIPTS"][4 : 4 + vs41]
+    sf4_sp = sf4["SCRIPTS"][4 : 4 + vs41]
+    r41_sp = r41["SCRIPTS"][4 : 4 + vs41]
+    sf1_sp = sf1["SCRIPTS"][4 : 4 + vs33]
+
+    def _proj41(sp: bytes) -> bytes:
+        out = bytearray(vs33)
+        for o33, o41 in map33_41.items():
+            out[o33 : o33 + 4] = sp[o41 : o41 + 4]
+        return bytes(out)
+
+    de_sps = [sf1_sp, _proj41(sf3_sp), _proj41(sf4_sp), _proj41(r41_sp)]
+
+    mob_arrays: dict[int, tuple[int, int]] = {}
+    mob_consts: dict[int, set[int]] = defaultdict(set)
+    for seq in [mb_main] + mb_missions + list(mb_streamed.values()):
+        for inst in seq:
+            op, params = inst[2], inst[4]
+            for t, v in params:
+                if t in (0x07, 0x0C, 0x12):
+                    base, _idx, cnt, _flags = v
+                    stride = 1 if t == 0x07 else (2 if t == 0x0C else 4)
+                    mob_arrays[base] = max(mob_arrays.get(base, (0, 0)), (cnt * stride, stride))
+            if op in (0x0004, 0x0005) and len(params) == 2 and params[0][0] == 0x02:
+                t, v = params[1]
+                if t in (0x01, 0x04, 0x05):
+                    mob_consts[params[0][1]].add(v)
+                elif t == 0x06:
+                    mob_consts[params[0][1]].add(struct.unpack("<i", struct.pack("<f", v))[0])
+
+    n_mob = len(and_base_space) // 4
+    n_de = vs33 // 4
+    mob_v = [
+        (
+            struct.unpack_from("<i", and_base_space, c * 4)[0],
+            struct.unpack_from("<i", and_val_space, c * 4)[0],
+        )
+        for c in range(n_mob)
+    ]
+    de_v = [tuple(struct.unpack_from("<i", sp, c * 4)[0] for sp in de_sps) for c in range(n_de)]
+
+    def _cell_score(mc: int, dc: int) -> float:
+        mb0, mb1 = mob_v[mc]
+        dv = de_v[dc]
+        s = 0.0
+        # Only floats / ASCII strings / large timers (|v| >= 10000) get strong anchor weight;
+        # small sequential integers (like car_gen handle IDs 50..300) get modest weight so
+        # accidental +3 handle shifts between two saves cannot trigger spurious DEL/INS loops.
+        is_distinct_0 = abs(mb0) >= 10_000
+        is_distinct_1 = abs(mb1) >= 10_000
+        if mb0 == dv[1]:
+            s += 6.0 if is_distinct_0 else (1.5 if mb0 != 0 else 0.4)
+        elif mb0 != 0 and mb0 in dv:
+            s += 4.0 if is_distinct_0 else 1.0
+        elif is_distinct_0 and all(abs(x) >= 10_000 for x in dv) and mb0 not in dv:
+            s -= 3.0
+        elif (mb0 == 0) != (dv[1] == 0):
+            s -= 0.4
+        if mb1 != 0 and mb1 in dv:
+            s += 4.0 if is_distinct_1 else 0.8
+        cs = mob_consts.get(mc * 4)
+        if cs and any(x in cs and abs(x) >= 500 for x in dv):
+            s += 5.0
+        return s
+
+    def _var_score(vt, d_cells: int) -> float:
+        _sc, _nm, de_off, sz = vt
+        dc0 = de_off // 4
+        mc0 = dc0 - d_cells
+        if mc0 < 2 or mc0 + sz > n_mob:
+            return -1e9
+        s = 0.0
+        if sz > 1:
+            arr = mob_arrays.get(mc0 * 4)
+            if arr and arr[0] == sz:
+                s += 25.0 + sz * 0.5
+            elif arr and abs(arr[0] - sz) <= 2:
+                s += 10.0
+        for k in range(sz):
+            s += _cell_score(mc0 + k, dc0 + k)
+        return s
+
+    d_min, d_max = 0, 74
+    d_range = d_max - d_min + 1
+    neg = -1e18
+    dp = [neg] * d_range
+    dp[0] = 0.0
+    back = []
+    for vt in g33:
+        _sc, _nm, de_off, sz = vt
+        ndp = [neg] * d_range
+        nback = [None] * d_range
+        for d in range(d_min, d_max + 1):
+            prev = dp[d - d_min]
+            if prev <= neg / 2:
+                continue
+            ms = _var_score(vt, d)
+            if ms > -1e8 and prev + ms > ndp[d - d_min]:
+                ndp[d - d_min] = prev + ms
+                nback[d - d_min] = (d, "M")
+            if d + sz <= d_max:
+                dc0 = de_off // 4
+                all_zero = all(x == 0 for k in range(sz) for x in de_v[dc0 + k])
+                cand = prev + (-1.5 if all_zero else -3.0)
+                if cand > ndp[d + sz - d_min]:
+                    ndp[d + sz - d_min] = cand
+                    nback[d + sz - d_min] = (d, "INS")
+            # Strong deletion penalty (-80/cell) prevents spurious handle-ID shifts while
+            # faithfully capturing the genuine -8B ROULETTE->BLACKJ deletion (40+ float anchors).
+            for k in (1, 2):
+                if d - k >= d_min:
+                    ms3 = _var_score(vt, d - k)
+                    if ms3 > -1e8:
+                        cand = prev + ms3 - 80.0 * k
+                        if cand > ndp[d - k - d_min]:
+                            ndp[d - k - d_min] = cand
+                            nback[d - k - d_min] = (d, f"DEL{k}")
+        dp = ndp
+        back.append(nback)
+
+    d = 70  # (49492 - 49212) // 4
+    acts = []
+    for i in range(len(g33) - 1, -1, -1):
+        pd, act = back[i][d - d_min]
+        acts.append((g33[i], pd, d, act))
+        d = pd
+    acts.reverse()
+
+    mob_to_de33: dict[int, int] = {}
+    for (_sc, _nm, de_off, sz), _pd, nd, act in acts:
+        if act == "M" or act.startswith("DEL"):
+            for k in range(sz):
+                mob_to_de33[((de_off // 4) - nd + k) * 4] = de_off + k * 4
+
+    # Sanity-check key landmarks!
+    assert mob_to_de33[0x0660] == 0x0668  # ONMISSION
+    assert mob_to_de33[0x01AC] == 0x01B4  # ONE_SIXTEENTH
+    assert mob_to_de33[0x2CE4] == 0x2D40  # INITIAL.DONE_AMBULANCE_PROGRESS
+    assert mob_to_de33[0x2CE8] == 0x2D44  # INITIAL.DONE_COPCAR_PROGRESS
+    assert mob_to_de33[0x2D58] == 0x2DB4  # INITIAL.RETURNED_OYSTERS_FLAG
+
+    segs_mob_to_de33 = _pack_segments(mob_to_de33)
+    mob_to_de41 = {mo: map33_41[d33] for mo, d33 in mob_to_de33.items() if d33 in map33_41}
+    segs_mob_to_de41 = _pack_segments(mob_to_de41)
+    print(
+        f"Verified Android -> DE33 global map: {len(mob_to_de33)} cells in {len(segs_mob_to_de33)} segments; "
+        f"Android -> DE41: {len(mob_to_de41)} cells in {len(segs_mob_to_de41)} segments"
+    )
+
+    # DE-updated static ms_skip strings (12 updated mission strings in 0x2834..0x28bc)
+    de41_ms_skip_overrides = []
+    de33_ms_skip_overrides = []
+    for off, val in mobile_startup_globals:
+        d33 = mob_to_de33.get(off)
+        d41 = mob_to_de41.get(off)
+        if d41 is not None:
+            v41 = struct.unpack_from("<i", sf3_sp, d41)[0]
+            if v41 != val:
+                de41_ms_skip_overrides.append([d41, v41])
+        if d33 is not None:
+            v33 = struct.unpack_from("<i", sf1_sp, d33)[0]
+            if v33 != val:
+                de33_ms_skip_overrides.append([d33, v33])
+
+    # 3. MAIN IP alignment: Classic Android <-> DE41 (via //SyncPoints) and DE41 <-> DE33 (via //Labels)
+    main_sz_41 = struct.unpack_from("<I", sf3["SCRIPTS"], 4 + vs41 + 2290)[0]
+    main_sz_33 = struct.unpack_from("<I", sf1["SCRIPTS"], 4 + vs33 + 2290)[0]
+    assert main_sz_41 == 265302 and main_sz_33 == 264906
+
+    shared_lbl = sorted(
+        [(lbl33[k], lbl41[k]) for k in set(lbl33) & set(lbl41) if lbl33[k] < main_sz_33 and lbl41[k] < main_sz_41]
+    )
+    # Compact label anchors to only points where delta changes (100% lossless piecewise step function!)
+    de33_to_de41_lbl_anchors: list[list[int]] = []
+    for a33, a41 in shared_lbl:
+        dlt = a41 - a33
+        if not de33_to_de41_lbl_anchors or (de33_to_de41_lbl_anchors[-1][1] - de33_to_de41_lbl_anchors[-1][0]) != dlt:
+            de33_to_de41_lbl_anchors.append([a33, a41])
+
+    lbl41_addrs = [x[1] for x in shared_lbl]
+
+    def _map_41_to_33(ip41: int) -> int:
+        pos = bisect.bisect_right(lbl41_addrs, ip41) - 1
+        if pos < 0:
+            return ip41
+        a33, a41 = shared_lbl[pos]
+        return ip41 + (a33 - a41)
+
+    sp41_main = sorted(addr for _, addr in sp41 if addr < main_sz_41)
+    mob_syncs = sorted(
+        {
+            mb_main[i + 1][0]
+            for i, inst in enumerate(mb_main)
+            if inst[2] in (0x0001, 0x0050, 0x03A4) and i + 1 < len(mb_main)
+        }
+    )
+    mob_gaps = [mob_syncs[i + 1] - mob_syncs[i] for i in range(len(mob_syncs) - 1)]
+    de_gaps = [sp41_main[i + 1] - sp41_main[i] for i in range(len(sp41_main) - 1)]
+    sm_sp = difflib.SequenceMatcher(None, mob_gaps, de_gaps, autojunk=False)
+    ip_mob_to_de41: dict[int, int] = {}
+    for tag, i1, i2, j1, j2 in sm_sp.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1 + 1):
+                ip_mob_to_de41[mob_syncs[i1 + k]] = sp41_main[j1 + k]
+
+    # Explicit verified `main` thread idle WAIT pair (platform-specific main loop wait)
+    ip_mob_to_de41[0x106AD] = 0x1083D
+
+    # Verify all 89 vanilla Android threads have exact DE41 & DE33 idle IPs!
+    de41_thread_idle: dict[str, int] = {}
+    de33_thread_idle: dict[str, int] = {}
+    for k, (idx, nm) in enumerate(mb_th):
+        end_i = mb_th[k + 1][0] if k + 1 < len(mb_th) else len(mb_main)
+        for j in range(idx, end_i - 1):
+            if mb_main[j][2] == 0x0001:
+                mip = mb_main[j + 1][0]
+                dip41 = ip_mob_to_de41[mip]
+                de41_thread_idle[nm] = dip41
+                de33_thread_idle[nm] = _map_41_to_33(dip41)
+                break
+    de41_thread_idle["main"] = 0x1083D
+    de33_thread_idle["main"] = 0x107E1
+
+    ip_mob_to_de33 = {mo: _map_41_to_33(d41) for mo, d41 in ip_mob_to_de41.items()}
+    ip_mob_to_de33[0x106AD] = 0x107E1
+
+    print(
+        f"Verified MAIN IP sync maps: mob<->de41={len(ip_mob_to_de41)} exact pts, "
+        f"mob<->de33={len(ip_mob_to_de33)} exact pts, "
+        f"de33<->de41 label anchors={len(de33_to_de41_lbl_anchors)} (all {len(de41_thread_idle)} threads mapped)"
+    )
+
+    # Extract clean DE POSTEFFECTS default (from sf4 with uninitialized padding bytes zeroed)
+    pe_de = bytearray(sf4["POSTEFFECTS"][4 : 4 + 348])
+    for a, b in [
+        (8, 12), (43, 44), (57, 60), (69, 72), (78, 80), (137, 140),
+        (166, 168), (174, 176), (197, 200), (235, 236), (273, 276),
+        (281, 284), (297, 300), (325, 328), (338, 340),
+    ]:
+        for i in range(a, b):
+            pe_de[i] = 0
+
+    return {
+        "de_scm_headers": {
+            "41": {
+                "revision": 41,
+                "version_id": 0x53A7E418,
+                "seal_variant": "inverted",
+                "has_searchlights": True,
+                "var_space_size": vs41,
+                "script_space_header_hex": sf3_sp[:8].hex(),
+                "on_mission_flag_offset": 1640,
+                "main_script_size": main_sz_41,
+                "largest_mission_size": 68915,
+                "mission_count": 151,
+                "exclusive_mission_count": 0,
+                "max_mission_locals": 975,
+                "gametime_global_offset": 0x18B8,
+                "ms_skip_idle_ip": 0x3559D,
+            },
+            "33": {
+                "revision": 33,
+                "version_id": 0xF2E813F3,
+                "seal_variant": "plain",
+                "has_searchlights": False,
+                "var_space_size": vs33,
+                "script_space_header_hex": sf1_sp[:8].hex(),
+                "on_mission_flag_offset": 1640,
+                "main_script_size": main_sz_33,
+                "largest_mission_size": 68675,
+                "mission_count": 151,
+                "exclusive_mission_count": 0,
+                "max_mission_locals": 975,
+                "gametime_global_offset": 0x18B4,
+                "ms_skip_idle_ip": 0x35411,
+            },
+        },
+        "global_mob_to_de33_segments": segs_mob_to_de33,
+        "global_de33_to_de41_segments": segs_33_to_41,
+        "global_mob_to_de41_segments": segs_mob_to_de41,
+        "de41_ms_skip_overrides": de41_ms_skip_overrides,
+        "de33_ms_skip_overrides": de33_ms_skip_overrides,
+        "ip_mob_to_de41_pairs": [[k, ip_mob_to_de41[k]] for k in sorted(ip_mob_to_de41)],
+        "ip_mob_to_de33_pairs": [[k, ip_mob_to_de33[k]] for k in sorted(ip_mob_to_de33)],
+        "ip_de33_to_de41_label_anchors": de33_to_de41_lbl_anchors,
+        "de41_thread_idle_ip": de41_thread_idle,
+        "de33_thread_idle_ip": de33_thread_idle,
+        "de_defaults": {
+            "ped_tail56_hex": (
+                "38000000ffffffff" + "00" * 24 + "1200fc10" + "00" * 20
+            ),
+            "obj_tail36_hex": "ffffffffffffffff" + "00" * 24 + "00007a44",
+            "pools_gap22_hex": "000000000000000000e5000000000200000000000000",
+            "gangwars_tail28_hex": "00" * 28,
+            "radar_tail2_hex": "0100",
+            "simple_prefs_15_hex": "010000006464010201000001010101",
+            "post_effects_default_hex": bytes(pe_de).hex(),
+        },
+    }
+
+
 def main():
     project_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser()
@@ -398,6 +873,12 @@ def main():
         type=Path,
         default=Path(os.environ.get("GTASA_ASSETS_DIR", "assets")),
         help="Directory containing vanilla SCM, opcode JSON, GXT, and sample save assets",
+    )
+    parser.add_argument(
+        "--de-assets",
+        type=Path,
+        default=Path(os.environ.get("GTASA_DE_ASSETS_DIR", "")) if os.environ.get("GTASA_DE_ASSETS_DIR") else None,
+        help="Optional directory containing reference DE rev 41 & rev 33 saves (GTASAsf3.sav, GTASAsf4.sav, clokyyyy/*)",
     )
     parser.add_argument(
         "--out",
@@ -615,7 +1096,7 @@ def main():
     assert len(post_effects_default) == 348
 
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "scm_headers": {
             "pc_v1": {
                 "var_space_size": 43808,
@@ -668,6 +1149,20 @@ def main():
         "gxt_key_to_title": gxt_titles,
         "post_effects_default_hex": post_effects_default.hex(),
     }
+
+    if args.de_assets and args.de_assets.exists():
+        de_data = generate_de_mappings(
+            de_assets=args.de_assets,
+            out_data_dir=args.out.parent,
+            mb_main=mb_main,
+            mb_missions=mb_missions,
+            mb_streamed=mb_streamed,
+            mb_th=mb_th,
+            and_base_space=g_base,
+            and_val_space=g_val,
+            mobile_startup_globals=mobile_startup_globals,
+        )
+        payload.update(de_data)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
